@@ -30,10 +30,27 @@ full memory latency for it, so the kernel only approaches HBM bandwidth with
 many programs in flight per SM. One program per parent tile gives 15-94 of
 them on the trained H=8k-16k chains (under one wave of 132 SMs, 0.5-1 TB/s
 where cuSPARSE reads 2.8 TB/s), so the children are split as well (split-K:
-one partial sum per (parent tile, child range), reduced by
-:func:`_sparse_io_sum_forward_single_epilogue_kernel`) up to this many
-programs per SM. The split is computed on the device from the actual column
+one partial sum per (parent tile, child range), added up by the tile's last
+range, see ``_B1_EPILOGUE_KERNEL``) up to this many programs per SM. The split is computed on the device from the actual column
 lengths, so a captured B=1 graph adapts to the batch it replays on."""
+
+_B1_EPILOGUE_KERNEL = os.environ.get("PYJUICE_SPARSE_IO_B1_EPILOGUE_KERNEL", "0") == "1"
+"""Who adds up the split partial sums of the single-sample forward.
+``"0"`` (the default since 2026-11-18): the main kernel itself
+(``SUM_PARTIALS``): a parent tile with one split writes its output directly;
+with several splits every work item stores its partial sums and counts itself
+in the tile's arrival counter, and the item that arrives last adds the tile's
+partials in split order (the order of the separate kernel, so the outputs are
+bitwise the same), writes the output and resets the counter. ``"1"``: the
+separate kernel :func:`_sparse_io_sum_forward_single_epilogue_kernel`,
+launched after every step of a CUDA-graph forward (whose split is only known
+on the device) and after every eager step with more than one split; it stays
+for the stream / gather variant (``HYBRID``) and as the reference of the
+tests. Measured 2026-11-18 on an A100 (prune-pc ``bench_b1_sum_kernel.py``,
+GPU time of the B=1 graph replay per 128-token sequence): 1.7-2.2 us less per
+step where every tile has one split (0.98 -> 0.70 ms, top-k k=4 at h=512),
+0.7-1.5 us where tiles are split (the counter and the reload of the partials
+cost 1-3 us of the 2-4 us the separate kernel took)."""
 
 _FWD_BATCHED_BLOCK_B = 1
 """Batch-axis tile size for the batched (B>1) forward. Per-sample columns
@@ -471,8 +488,10 @@ class SparseIOSumLayer(SparseInputSumLayer):
         tile, child range) work items — see
         :func:`_sparse_io_sum_forward_single_kernel`. An eager launch whose
         children fit one range per parent tile writes the result directly;
-        otherwise the kernel writes one partial sum per work item and the
-        epilogue reduces them."""
+        otherwise the kernel writes one partial sum per work item and reduces
+        them itself (``SUM_PARTIALS``, no second launch), or, with
+        ``_B1_EPILOGUE_KERNEL`` on or the stream / gather variant, the separate
+        epilogue kernel reduces them."""
         _, _, pid_start, _, _, NB_ch, BS, CBS = block
         TILE_M, BLOCK_K = _scat.B1_TILE, _FWD_BLOCK_K
         static = sv_in.static
@@ -499,6 +518,10 @@ class SparseIOSumLayer(SparseInputSumLayer):
         k_tiles = triton.cdiv(sv_in.total_nnz, BLOCK_K)
         n_prog = max(1, min(n_m * k_tiles, _FWD_SINGLE_PROGRAMS_PER_SM * _num_sms(params.device)))
         direct = not static and not hybrid and _single_forward_splits(k_tiles, n_m, n_prog)[0] == 1
+        # The main kernel sums the split partials itself (no epilogue launch).
+        sum_partials = not direct and not hybrid and not _B1_EPILOGUE_KERNEL
+        dummy = sv_in.values
+        counters = dummy                                   # unused unless sum_partials
         if direct:
             partials = sv_out.values                       # unused
         else:
@@ -507,10 +530,15 @@ class SparseIOSumLayer(SparseInputSumLayer):
                 partials = static_ctx.buffer((id(self), "fwd_partials", blk_idx), (n,))
             else:
                 partials = _ws_scratch("fwd_partials", (n,), params.device)
-        dummy = sv_in.values
+            if sum_partials:                               # one arrival counter per parent tile
+                if static:
+                    counters = static_ctx.counters((id(self), "fwd_counters", blk_idx), max(n_m, 1))
+                else:
+                    counters = _b1_counters(max(n_m, 1), params.device)
         _sparse_io_sum_forward_single_kernel[(n_prog,)](
             values_out_ptr=sv_out.values,
             partials_ptr=partials,
+            counters_ptr=counters,
             mparams_ptr=params,
             in_indices_ptr=sv_in.indices,
             in_values_ptr=sv_in.values,
@@ -539,8 +567,9 @@ class SparseIOSumLayer(SparseInputSumLayer):
             HYBRID=hybrid,
             ALIGNED=BS % TILE_M == 0,
             ROWS_MASK=sv_out.num_rows % TILE_M != 0,
+            SUM_PARTIALS=sum_partials,
         )
-        if not direct:
+        if not direct and not sum_partials:
             BLOCK = 256
             _sparse_io_sum_forward_single_epilogue_kernel[(triton.cdiv(sv_out.total_nnz, BLOCK),)](
                 values_out_ptr=sv_out.values,
@@ -944,6 +973,18 @@ def _ws_scratch(name: str, shape: Tuple[int, ...], device: torch.device,
         buf = torch.empty(n, dtype=dtype, device=device)
         _WS_SCRATCH[(name, device)] = buf
     return buf[:n].view(shape)
+
+
+def _b1_counters(n: int, device: torch.device) -> torch.Tensor:
+    """Process-wide arrival counters of the eager single-sample forward with
+    ``SUM_PARTIALS`` (one int32 per parent tile). Zero when allocated; every
+    launch leaves the counters it used at zero, so one buffer serves every
+    layer (they run one at a time on one stream)."""
+    buf = _WS_SCRATCH.get(("b1_counters", device))
+    if buf is None or buf.numel() < n:
+        buf = torch.zeros(n, dtype=torch.int32, device=device)
+        _WS_SCRATCH[("b1_counters", device)] = buf
+    return buf
 
 
 def _num_sms(device: torch.device) -> int:
@@ -1353,14 +1394,14 @@ def _single_forward_splits_dev(k_in, k_out, n_prog, TILE_M: tl.constexpr,
     do_not_specialize=["pid_start", "K_in", "K_out", "n_prog", "dense_start", "n_dense",
                        "sparse_start", "n_sparse", "num_rows"],
     do_not_specialize_on_alignment=[
-        "values_out_ptr", "partials_ptr",
+        "values_out_ptr", "partials_ptr", "counters_ptr",
         "in_indices_ptr", "in_values_ptr", "max_val_ptr", "out_indices_ptr",
         "in_col_starts_ptr", "in_nnz_ptr", "out_col_starts_ptr", "out_nnz_ptr",
         "dense_tiles_ptr", "sparse_rows_ptr", "desc_ptr",
     ],
 )
 def _sparse_io_sum_forward_single_kernel(
-    values_out_ptr, partials_ptr,
+    values_out_ptr, partials_ptr, counters_ptr,
     mparams_ptr,
     in_indices_ptr, in_values_ptr, max_val_ptr,
     out_indices_ptr,
@@ -1372,7 +1413,7 @@ def _sparse_io_sum_forward_single_kernel(
     NB_ch: tl.constexpr, BS: tl.constexpr, CBS: tl.constexpr,
     TILE_M: tl.constexpr, BLOCK_K: tl.constexpr,
     DEVICE_SIZES: tl.constexpr, DIRECT: tl.constexpr, HYBRID: tl.constexpr,
-    ALIGNED: tl.constexpr, ROWS_MASK: tl.constexpr,
+    ALIGNED: tl.constexpr, ROWS_MASK: tl.constexpr, SUM_PARTIALS: tl.constexpr,
 ):
     """Single-sample forward of one SparseIOSumLayer block, grid ``(n_prog,)``.
     The work items are the (parent tile, child range) pairs of a split-K
@@ -1390,6 +1431,11 @@ def _sparse_io_sum_forward_single_kernel(
                                    + cslot_k*BS + within_m]
       partial[m] = Σ_{k ∈ range} W[m, k] · v_k
       DIRECT:  values_out[m] = log(partial[m]) + max_val   (one range per parent tile)
+      SUM_PARTIALS: the same when the device split has one range; else the
+               partials are stored and the tile's last item sums them
+               (:func:`_single_finish_split_tile`, ``counters_ptr``: one
+               zeroed int32 per parent tile, left zero again); an empty input
+               column writes ``-inf`` (what the epilogue writes)
       else:    partials[s * n_m * TILE_M + m] = partial[m] (summed by the epilogue)
 
     ``DEVICE_SIZES``: the static B=1 containers of a CUDA-graph forward, whose
@@ -1438,6 +1484,14 @@ def _sparse_io_sum_forward_single_kernel(
     n_m, n_s, ct = _single_forward_splits_dev(k_in, k_out_eff, n_prog, TILE_M, BLOCK_K)
     max_val = tl.load(max_val_ptr)                              # scalar
     max_val = tl.where(max_val == -float("inf"), 0.0, max_val)
+    if SUM_PARTIALS:
+        if n_s == 0:
+            # Empty input column (only a captured graph gets here; the eager
+            # forward skips the launch): no work items, every output log(0).
+            for t in range(pid, n_m, n_prog):
+                offs_t = t * TILE_M + tl.arange(0, TILE_M)
+                tl.store(values_out_ptr + offs_t, tl.full([TILE_M], -float("inf"), tl.float32),
+                         mask=offs_t < k_out)
 
     n_items = tl.cdiv(n_m * n_s - pid, n_prog)
     for i in range(0, n_items):
@@ -1500,8 +1554,39 @@ def _sparse_io_sum_forward_single_kernel(
             partial = tl.sum(acc, axis=1)                           # [TILE_M]
             if DIRECT:
                 tl.store(values_out_ptr + offs_m, tl.log(partial) + max_val, mask=mask_m)
+            elif SUM_PARTIALS:
+                if n_s == 1:
+                    tl.store(values_out_ptr + offs_m, tl.log(partial) + max_val, mask=mask_m)
+                else:
+                    _single_finish_split_tile(values_out_ptr, partials_ptr, counters_ptr, partial,
+                                              offs_m, mask_m, m_tile, s, n_m, n_s, max_val, TILE_M)
             else:
                 tl.store(partials_ptr + s * (n_m * TILE_M) + offs_m, partial, mask=mask_m)
+
+
+@triton.jit
+def _single_finish_split_tile(values_out_ptr, partials_ptr, counters_ptr, partial, offs_m, mask_m,
+                              m_tile, s, n_m, n_s, max_val, TILE_M: tl.constexpr):
+    """One child range ``s`` of parent tile ``m_tile`` when the single-sample
+    forward sums its own partials (``SUM_PARTIALS``, more than one range):
+    store the partial sums, count the range in the tile's arrival counter and,
+    if it is the tile's last range to arrive, add the tile's partials in range
+    order (as :func:`_sparse_io_sum_forward_single_epilogue_kernel` does, so
+    the result is bitwise the same), write ``log(sum) + max_val`` and reset
+    the counter for the next launch. The barrier orders every thread's
+    partial store before the counter update, an acquire-release atomic at GPU
+    scope (one thread per program), so the program that arrives last sees all
+    partials; it reads them past L1 (``.cg``)."""
+    tl.store(partials_ptr + s * (n_m * TILE_M) + offs_m, partial, mask=mask_m)
+    tl.debug_barrier()
+    arrived = tl.atomic_add(counters_ptr + m_tile, 1, sem="acq_rel", scope="gpu")
+    if arrived == n_s - 1:
+        tot = tl.zeros([TILE_M], dtype=tl.float32)
+        for s2 in range(0, n_s):
+            tot += tl.load(partials_ptr + s2 * (n_m * TILE_M) + offs_m, mask=mask_m, other=0.0,
+                           cache_modifier=".cg")
+        tl.store(values_out_ptr + offs_m, tl.log(tot) + max_val, mask=mask_m)
+        tl.store(counters_ptr + m_tile, 0)
 
 
 @triton.jit

@@ -11,6 +11,18 @@ from .prod_layer import ProdLayer
 from .sum_layer import SumLayer
 
 
+_LAYER_RUNS = 0
+"""Calls of :meth:`LayerGroup.forward` / ``backward`` / ``callback`` in this
+process. Every pass that runs layer Python code (eager forward and backward,
+graph capture, sampling, top-down and partition passes) goes through a layer
+group, so an unchanged count means that no layer has reassigned its host-side
+attributes since (``SparseGraphState.restore_bindings`` skips its work then)."""
+
+
+def layer_runs() -> int:
+    return _LAYER_RUNS
+
+
 class LayerGroup(nn.Module):
     def __init__(self, layers: Sequence[Layer]):
         super(LayerGroup, self).__init__()
@@ -42,16 +54,22 @@ class LayerGroup(nn.Module):
             layer.to(device)
 
     def forward(self, *args, **kwargs):
+        global _LAYER_RUNS
+        _LAYER_RUNS += 1
 
         for layer in self.layers:
             layer.forward(*args, **kwargs)
 
     def backward(self, *args, **kwargs):
+        global _LAYER_RUNS
+        _LAYER_RUNS += 1
 
         for layer in self.layers:
             layer.backward(*args, **kwargs)
 
     def callback(self, callback_fn: Optional[Callable], *args, **kwargs):
+        global _LAYER_RUNS
+        _LAYER_RUNS += 1
 
         if callback_fn is not None:
             for layer in self.layers:

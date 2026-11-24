@@ -47,6 +47,7 @@ import triton
 import triton.language as tl
 
 from pyjuice.layer import SparseNodeValues
+from pyjuice.layer.layer_group import layer_runs as _layer_runs
 from pyjuice.layer.sparse_io_sum_layer import _WS_SCRATCH
 from pyjuice.nodes.distributions.sparse_categorical import b1_hybrid_enabled
 
@@ -62,6 +63,17 @@ MAX_MASKED_PROFILES = 8
 sweep over query positions creates many). Least recently used go first."""
 
 _STATE_IDS = itertools.count()
+
+_BOUND: Optional[Tuple[int, int]] = None
+"""``(id of the bindings list last put on the layers, layer-group run count
+then)``; see :meth:`SparseGraphState.restore_bindings`. New bindings are only
+made by running layer code, which advances the count, so a reused ``id``
+never matches."""
+
+
+def _mark_bound(bindings) -> None:
+    global _BOUND
+    _BOUND = (id(bindings), _layer_runs())
 
 
 def masked_vars(missing_mask: Optional[torch.Tensor]) -> Tuple[int, ...]:
@@ -238,6 +250,17 @@ class SparseGraphState:
         assert tuple(buf.shape) == tuple(shape), (key, tuple(buf.shape), shape)
         return buf
 
+    def counters(self, key: tuple, n: int) -> torch.Tensor:
+        """Fixed-address int32 workspace of ``n`` counters, zero when
+        allocated. The kernels that count in it leave it zero after every
+        launch (arrival counters), so replays need no reset node."""
+        buf = self._buffers.get(key)
+        if buf is None:
+            buf = torch.zeros(n, dtype=torch.int32, device=self.device)
+            self._buffers[key] = buf
+        assert buf.dtype == torch.int32 and buf.numel() == n, (key, buf.dtype, buf.numel(), n)
+        return buf
+
     def max_buffer(self, layer) -> torch.Tensor:
         """``[layer.graph_max_rows(), B]`` running-max rows of ``layer``, reset
         to ``-inf`` by :meth:`begin_pass`."""
@@ -271,13 +294,24 @@ class SparseGraphState:
     def snapshot_bindings(self):
         # Graph replay updates tensors but does not repeat Python assignments.
         # Restore the containers/caches belonging to this execution profile.
-        return [(layer, name, list(getattr(layer, name)))
-                for layer in self._layers for name in getattr(layer, "graph_host_state", ())]
+        bindings = [(layer, name, list(getattr(layer, name)))
+                    for layer in self._layers for name in getattr(layer, "graph_host_state", ())]
+        _mark_bound(bindings)                      # the layers hold exactly these now
+        return bindings
 
     @staticmethod
     def restore_bindings(bindings):
+        """Put ``bindings`` (a snapshot) back on the layers. Nothing to do if
+        they were the last bindings put there and no layer has run since (a
+        replay runs no layer code), e.g. replay after replay of one graph.
+        ``object.__setattr__``: the attributes are plain lists, so
+        ``nn.Module.__setattr__``'s parameter / buffer / submodule checks
+        (about 1.8 us each, 600+ per sparse HMM chain) only cost time."""
+        if _BOUND == (id(bindings), _layer_runs()):
+            return
         for layer, name, values in bindings:
-            setattr(layer, name, list(values))
+            object.__setattr__(layer, name, list(values))
+        _mark_bound(bindings)
 
     def begin_pass(self) -> None:
         """First nodes of the graph: reset the running maxima and resolve the
@@ -383,5 +417,7 @@ class SparseGraphState:
                        pattern_cache: Optional[dict]) -> None:
         """After a replay, before an eager backward: let every layer rebuild
         the host-side state the eager backward reads from its forward."""
+        global _BOUND
+        _BOUND = None                              # rewrites layer attributes outside a layer group
         for layer in self._layers:
             layer.graph_rebind_outputs(self, data_cpu, data_list, pattern_cache)
