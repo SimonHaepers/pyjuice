@@ -1088,7 +1088,12 @@ class InputLayer(Layer, nn.Module):
                               fw_local_ids_ptr, partial_eval: tl.constexpr, layer_num_nodes: tl.constexpr, batch_size: tl.constexpr, 
                               num_vars_per_node: tl.constexpr, nv_block_size: tl.constexpr, node_offset: tl.constexpr, BLOCK_SIZE: tl.constexpr):
         pid = tl.program_id(axis = 0)
-        block_start = pid * BLOCK_SIZE
+        # A node buffer of 2^31 values or more: the positions ``node * batch_size + b`` in 64 bits (a compile-time
+        # branch: below that, the 32-bit kernel as before).
+        if (node_offset + layer_num_nodes) * batch_size >= 2147483648:
+            block_start = pid.to(tl.int64) * BLOCK_SIZE
+        else:
+            block_start = pid * BLOCK_SIZE
 
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < layer_num_nodes * batch_size
@@ -1131,7 +1136,12 @@ class InputLayer(Layer, nn.Module):
                                 layer_num_nodes: tl.constexpr, batch_size: tl.constexpr, node_offset: tl.constexpr, 
                                 BLOCK_SIZE: tl.constexpr, partial_eval: tl.constexpr, mode: tl.constexpr):
         pid = tl.program_id(axis = 0)
-        block_start = pid * BLOCK_SIZE
+        # A node buffer of 2^31 values or more: the positions ``node * batch_size + b`` in 64 bits (a compile-time
+        # branch: below that, the 32-bit kernel as before).
+        if (node_offset + layer_num_nodes) * batch_size >= 2147483648:
+            block_start = pid.to(tl.int64) * BLOCK_SIZE
+        else:
+            block_start = pid * BLOCK_SIZE
 
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < layer_num_nodes * batch_size
@@ -1171,7 +1181,12 @@ class InputLayer(Layer, nn.Module):
                                batch_size: tl.constexpr, num_vars_per_node: tl.constexpr, num_vars: tl.constexpr, nv_block_size: tl.constexpr, node_offset: tl.constexpr, 
                                missing_mask_mode: tl.constexpr, pass_type: tl.constexpr, BLOCK_SIZE: tl.constexpr, TILE_SIZE_K: tl.constexpr):
         pid = tl.program_id(axis = 0)
-        block_start = pid * BLOCK_SIZE
+        # A node buffer of 2^31 values or more: the positions ``node * batch_size + b`` in 64 bits (a compile-time
+        # branch: below that, the 32-bit kernel as before).
+        if (node_offset + layer_num_nodes) * batch_size >= 2147483648:
+            block_start = pid.to(tl.int64) * BLOCK_SIZE
+        else:
+            block_start = pid * BLOCK_SIZE
 
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < layer_num_nodes * batch_size
