@@ -171,6 +171,7 @@ class BlockedInputSumLayer(DenseSumLayer):
                 K=k,
                 NB_ch=NB_ch, BS=BS, CBS=CBS,
                 TILE_M=TILE_M, BLOCK_K=BLOCK_K,
+                INT64=node_mars.numel() >= 2 ** 31,
             )
         return None
 
@@ -271,6 +272,7 @@ class BlockedInputSumLayer(DenseSumLayer):
                 COMPUTE_PFLOWS=1 if compute_pflows else 0,
                 NEGATE_PFLOWS=1 if negate_pflows else 0,
                 ATOMIC_PFLOWS=1 if batch_size > 1 else 0,
+                INT64=node_mars.numel() >= 2 ** 31,
             )
         return None
 
@@ -298,6 +300,7 @@ def _blocked_input_sum_forward_kernel(
     var_id, nid_start, pid_start, batch_size, K,
     NB_ch: tl.constexpr, BS: tl.constexpr, CBS: tl.constexpr,
     TILE_M: tl.constexpr, BLOCK_K: tl.constexpr,
+    INT64: tl.constexpr = False,
 ):
     """Grid ``(NB * BS / TILE_M, B)``: one program per (parent tile, sample).
     ``node_mars[nid_start + h, b] = log(Σ_j W[h, m_b·K + j] · exp(v[b, j] − max_b)) + max_b``."""
@@ -332,7 +335,10 @@ def _blocked_input_sum_forward_kernel(
         acc += tl.sum(W * vk[None, :], axis=1)
 
     result = tl.log(acc + 1e-24) + max_val
-    tl.store(node_mars_ptr + (nid_start + offs_h) * batch_size + b, result)
+    rows = nid_start + offs_h
+    if INT64:                                                       # node_mars holds 2^31 values or more
+        rows = rows.to(tl.int64)
+    tl.store(node_mars_ptr + rows * batch_size + b, result)
 
 
 @triton.jit(
@@ -349,6 +355,7 @@ def _blocked_input_sum_backward_kernel(
     allow_modify_flows: tl.constexpr,
     COMPUTE_PFLOWS: tl.constexpr, NEGATE_PFLOWS: tl.constexpr,
     ATOMIC_PFLOWS: tl.constexpr,
+    INT64: tl.constexpr = False,
 ):
     """Grid ``(cdiv(K, TILE_J), B)``: one program per (child tile, sample).
 
@@ -382,9 +389,12 @@ def _blocked_input_sum_backward_kernel(
         mask_h = offs_h < num_parents
         pblock = offs_h // BS
         within = offs_h % BS
-        nflow = tl.load(node_flows_ptr + (nid_start + offs_h) * batch_size + b,
+        rows = nid_start + offs_h
+        if INT64:                                                   # node_mars holds 2^31 values or more
+            rows = rows.to(tl.int64)
+        nflow = tl.load(node_flows_ptr + rows * batch_size + b,
                         mask=mask_h, other=0.0)
-        nmars = tl.load(node_mars_ptr + (nid_start + offs_h) * batch_size + b,
+        nmars = tl.load(node_mars_ptr + rows * batch_size + b,
                         mask=mask_h, other=0.0)
         W_off = (
             pid_start
